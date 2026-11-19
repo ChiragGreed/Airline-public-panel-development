@@ -1,0 +1,2 @@
+# Secrets
+Never commit credentials. Production secrets will use read-only mounted files. Development provisioning with npm run auth:user creates ignored dev-users.json with salted password hashes and server-owned roles/receiver assignments. No default users are shipped. Local database mode creates ignored local-auth.sqlite with inspectable OTPs, as explicitly requested by the user. Read your active code with npm run auth:otp -- your-email. SMTP credentials are unnecessary locally; Mailtrap can be enabled later through .env. See docs/AUTHENTICATION.md.

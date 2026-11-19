@@ -1,0 +1,82 @@
+import { describe, expect, it } from 'vitest';
+import { createHmac } from 'node:crypto';
+import { iceConfiguration } from '../src/services/iceConfiguration.js';
+import { CallManager } from '../src/services/callManager.js';
+import { ReceiverManager } from '../src/services/receiverManager.js';
+import type { Identity } from '@calling-app/contracts';
+import supertest from 'supertest';
+import { AuthService } from '../src/services/authService.js';
+import { createApp } from '../src/app.js';
+import { readEnv } from '../src/config/env.js';
+describe('accepted-call media authorization', () => {
+  it('rotates TURN usernames across negotiation generations even within the same second', () => {
+    const call = { callId: 'call', callerId: 'caller', receiverId: 'receiver', receiverEndpointId: 'receiver', state: 'ACCEPTED' as const, generation: 0, createdAt: 0 };
+    const identity: Identity = { userId: 'caller', role: 'CALLER', displayName: 'Caller', authorizedReceiverIds: [], expiresAt: 2000000 };
+    const env = { NODE_ENV: 'development' as const, TURN_URLS: ['turns:relay.test:443?transport=tcp'], TURN_SHARED_SECRET: 'test-secret' };
+    const first = iceConfiguration(env, call, identity, 1000000).iceServers[0]!;
+    const next = iceConfiguration(env, { ...call, generation: 1 }, identity, 1000000).iceServers[0]!;
+    expect(first.username).not.toBe(next.username);
+    expect(next.credential).toBe(createHmac('sha1', 'test-secret').update(next.username).digest('base64'));
+    expect(next.username.split(':')[0]).toBe(first.username.split(':')[0]);
+  });
+  it('uses static TURN credentials without treating them as expiring credentials', () => {
+    const call = { callId: 'call', callerId: 'caller', receiverId: 'receiver', receiverEndpointId: 'receiver', state: 'ACCEPTED' as const, generation: 0, createdAt: 0 };
+    const identity: Identity = { userId: 'caller', role: 'CALLER', displayName: 'Caller', authorizedReceiverIds: [], expiresAt: 2000000 };
+    const config = iceConfiguration({ NODE_ENV: 'development', ICE_TRANSPORT_POLICY: 'relay', TURN_URLS: ['turn:relay.test:3478'], TURN_SHARED_SECRET: '', TURN_USERNAME: 'turn-user', TURN_PASSWORD: 'turn-password' }, call, identity, 1000000);
+    expect(config.iceTransportPolicy).toBe('relay');
+    expect(config.iceServers).toEqual([{ urls: ['turn:relay.test:3478'], username: 'turn-user', credential: 'turn-password' }]);
+    expect(config.expiresAt).toBeNull();
+  });
+  it('enforces real session cookies and membership on the ICE HTTP endpoint', async () => {
+    let code = '';
+    const auth = new AuthService({ verifyPassword: async (email) => ({ userId: email, email, displayName: email, role: email === 'receiver@test.local' ? 'RECEIVER' : 'CALLER', authorizedReceiverIds: ['receiver'], ...(email === 'receiver@test.local' ? { assignedReceiverId: 'receiver' } : {}) }) }, { sendCode: async (_email, value) => { code = value; } }, { otpTtlSeconds: 300, sessionTtlSeconds: 1800, sessionIdleSeconds: 900 });
+    const session = async (email: string) => { const login = await auth.login(email, 'test-input', email); return auth.verify(login.challenge.challengeId, login.binding, code, email); };
+    const caller = await session('caller@test.local'); const receiver = await session('receiver@test.local'); const outsider = await session('outsider@test.local');
+    const receivers = new ReceiverManager(() => {}); receivers.register(receiver.identity, 'socket');
+    const calls = new CallManager(receivers, () => {}, () => {}); const call = calls.initiate(caller.identity, 'receiver');
+    const env = readEnv({ NODE_ENV: 'test', ICE_TRANSPORT_POLICY: 'relay', TURN_URLS: 'turn:relay.test:3478', TURN_USERNAME: 'turn-user', TURN_PASSWORD: 'turn-password' });
+    const app = createApp({ service: auth, allowedOrigins: [], secureCookies: false, otpTtlSeconds: 300, sessionTtlSeconds: 1800, emailDelivery: 'database', mediaConfiguration: (call, identity) => iceConfiguration(env, call, identity) }, { calls, receivers });
+    const endpoint = '/api/calls/' + call.callId + '/ice';
+    await supertest(app).get(endpoint).expect(401);
+    await supertest(app).get(endpoint).set('Cookie', 'calling_app_session=' + caller.token).expect(409);
+    calls.accept(receiver.identity, call.callId);
+    await supertest(app).get(endpoint).set('Cookie', 'calling_app_session=' + outsider.token).expect(403);
+    const result = await supertest(app).get(endpoint).set('Cookie', 'calling_app_session=' + caller.token).expect(200);
+    expect(result.body.iceTransportPolicy).toBe('relay');
+    expect(result.body.iceServers).toEqual([{ urls: ['turn:relay.test:3478'], username: 'turn-user', credential: 'turn-password' }]);
+    expect(result.headers['cache-control']).toBe('no-store');
+    calls.end(receiver.identity, call.callId);
+    await supertest(app).get(endpoint).set('Cookie', 'calling_app_session=' + caller.token).expect(409);
+    expect(readEnv({}).RING_TIMEOUT_SECONDS).toBe(60);
+  });
+  it('denies ringing, foreign and ended callers, and issues call-bound temporary TURN credentials', () => {
+    const caller: Identity = { userId: 'caller', displayName: 'Caller', role: 'CALLER', authorizedReceiverIds: ['receiver'], expiresAt: Date.now() + 100000 };
+    const receiver: Identity = { ...caller, userId: 'receiver', role: 'RECEIVER', assignedReceiverId: 'receiver' };
+    const receivers = new ReceiverManager(() => {}); receivers.register(receiver, 'socket');
+    const calls = new CallManager(receivers, () => {}, () => {}); const call = calls.initiate(caller, 'receiver');
+    expect(() => calls.authorizeMedia(caller, call.callId)).toThrow('acceptance');
+    calls.accept(receiver, call.callId);
+    expect(() => calls.authorizeMedia({ ...caller, userId: 'outsider' }, call.callId)).toThrow('not permitted');
+    const config = iceConfiguration({ NODE_ENV: 'production', TURN_URLS: ['turn:relay.test:3478'], TURN_SHARED_SECRET: 'test-secret' }, calls.authorizeMedia(caller, call.callId), caller, 1000000);
+    expect(config.iceTransportPolicy).toBe('relay'); expect(config.expiresAt).toBe(1600000);
+    const credential = config.iceServers[0]!;
+    expect(credential.username).toContain(call.callId);
+    expect(credential.credential).toBe(createHmac('sha1', 'test-secret').update(credential.username).digest('base64'));
+    calls.end(caller, call.callId); expect(() => calls.authorizeMedia(caller, call.callId)).toThrow('ended');
+  });
+  it('requires TURN in production and uses local host candidates without external services in development', () => {
+    const call = { callId: 'call', callerId: 'caller', receiverId: 'receiver', receiverEndpointId: 'receiver', state: 'ACCEPTED' as const, generation: 0, createdAt: 0 };
+    const identity: Identity = { userId: 'caller', role: 'CALLER', displayName: 'Caller', authorizedReceiverIds: [], expiresAt: 0 };
+    expect(() => iceConfiguration({ NODE_ENV: 'production', TURN_URLS: [], TURN_SHARED_SECRET: '' }, call, identity)).toThrow('required');
+    expect(iceConfiguration({ NODE_ENV: 'development', TURN_URLS: [], TURN_SHARED_SECRET: '' }, call, identity).iceServers).toEqual([]);
+    expect(() => iceConfiguration({ NODE_ENV: 'development', ICE_TRANSPORT_POLICY: 'relay', TURN_URLS: [], TURN_SHARED_SECRET: '' }, call, identity)).toThrow('required');
+    expect(iceConfiguration({ NODE_ENV: 'development', ICE_TRANSPORT_POLICY: 'relay', TURN_URLS: ['turns:relay.test:443?transport=tcp'], TURN_SHARED_SECRET: 'test-secret' }, call, identity).iceTransportPolicy).toBe('relay');
+  });
+  it('validates static TURN username/password configuration', () => {
+    const base = { NODE_ENV: 'test', ICE_TRANSPORT_POLICY: 'relay', TURN_URLS: 'turn:65.1.44.51:3478' };
+    expect(readEnv({ ...base, TURN_USERNAME: 'turn-user', TURN_PASSWORD: 'turn-password' }).TURN_USERNAME).toBe('turn-user');
+    expect(() => readEnv({ ...base, TURN_USERNAME: 'turn-user' })).toThrow('both TURN_USERNAME and TURN_PASSWORD');
+    expect(() => readEnv({ ...base, TURN_USERNAME: 'turn-user', TURN_PASSWORD: 'turn-password', TURN_SHARED_SECRET: 'shared-secret' })).toThrow('either static TURN credentials');
+    expect(() => readEnv({ ICE_TRANSPORT_POLICY: 'relay', TURN_URLS: 'turn:65.1.44.51:3478' })).toThrow('TURN credentials');
+  });
+});

@@ -1,0 +1,25 @@
+node_modules/
+test-results/
+playwright-report/
+local_cred.txt
+.npm-cache/
+dist/
+coverage/
+.env
+.env.*
+!.env.example
+*.log
+playwright-report/
+test-results/
+secrets/*
+!secrets/README.md
+infrastructure/certs/*
+!infrastructure/certs/README.md
+
+!.env.docker.example
+infrastructure/local/
+
+# Only encrypted private backups may be committed.
+backups/*
+!backups/*.encrypted.json
+!backups/README.md

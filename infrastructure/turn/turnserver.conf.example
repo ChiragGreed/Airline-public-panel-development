@@ -1,0 +1,39 @@
+# Copy to ignored secrets/turnserver.conf; replace every CHANGE_ME.
+realm=CHANGE_ME_TURN_HOSTNAME
+server-name=CHANGE_ME_TURN_HOSTNAME
+listening-ip=CHANGE_ME_PRIVATE_IP
+relay-ip=CHANGE_ME_PRIVATE_IP
+# NAT: public/private; if public is directly bound use public alone.
+external-ip=CHANGE_ME_PUBLIC_IP/CHANGE_ME_PRIVATE_IP
+listening-port=3478
+tls-listening-port=443
+no-udp
+no-tcp
+no-dtls
+no-tlsv1
+no-tlsv1_1
+cert=/etc/coturn/certs/fullchain.pem
+pkey=/etc/coturn/certs/privkey.pem
+use-auth-secret
+static-auth-secret=CHANGE_ME_RANDOM_SECRET_MATCH_BACKEND_FILE
+fingerprint
+min-port=49160
+max-port=49200
+no-tcp-relay
+# UDP relay remains enabled: TLS transport to clients does not change relay allocation transport.
+no-cli
+no-multicast-peers
+no-loopback-peers
+no-software-attribute
+user-quota=4
+total-quota=200
+stale-nonce=600
+max-allocate-lifetime=600
+# Default deny all destinations; explicit exact self-relay public IP permits relay-to-relay calls only.
+# Add private relay IP only if hairpin/split DNS topology needs it; never broadly allow LANs.
+denied-peer-ip=0.0.0.0-255.255.255.255
+denied-peer-ip=::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+allowed-peer-ip=CHANGE_ME_PUBLIC_IP
+# Avoid Coturn's per-session username/IP logs; inspect health with allocation tests instead.
+log-file=/dev/null
+no-stdout-log

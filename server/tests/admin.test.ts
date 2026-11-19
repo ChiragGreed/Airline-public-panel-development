@@ -1,0 +1,100 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import supertest from 'supertest';
+import { hashPassword } from '../src/utils/password.js';
+import { DevelopmentIdentityProvider, developmentUsersSchema } from '../src/integration/developmentIdentityProvider.js';
+import { AdminDirectory } from '../src/services/adminDirectory.js';
+import { AuthService } from '../src/services/authService.js';
+import { createApp } from '../src/app.js';
+const folders: string[] = [];
+const password = 'test-only-admin-password'; const origin = 'http://127.0.0.1:5173';
+afterEach(async () => { for (const folder of folders.splice(0)) await rm(folder, { recursive: true, force: true }); });
+async function fixture() {
+  const folder = await mkdtemp(join(tmpdir(), 'calling-admin-')); folders.push(folder);
+  const usersFile = join(folder, 'users.json'); const file = join(folder, 'directory.json'); const hashed = await hashPassword(password);
+  const users = developmentUsersSchema.parse(['ADMIN', 'CALLER', 'RECEIVER'].map((role) => ({ userId: randomUUID(), displayName: role, email: role.toLowerCase() + '@test.local', role, authorizedReceiverIds: role === 'ADMIN' ? [] : ['receiver-1'], ...(role === 'RECEIVER' ? { assignedReceiverId: 'receiver-1' } : {}), ...hashed })));
+  await writeFile(usersFile, JSON.stringify(users));
+  const provider = await DevelopmentIdentityProvider.fromFile(usersFile, 'test'); const directory = await AdminDirectory.load(file, usersFile, provider, 'test');
+  let code = '';
+  const auth = new AuthService(provider, { sendCode: async (_email, value) => { code = value; } }, { otpTtlSeconds: 300, sessionTtlSeconds: 1800, sessionIdleSeconds: 1800 });
+  const login = async (email: string) => { const challenge = await auth.login(email, password, email); return auth.verify(challenge.challenge.challengeId, challenge.binding, code, email); };
+  const admin = await login('admin@test.local'); const caller = await login('caller@test.local');
+  const app = createApp({ service: auth, adminDirectory: directory, allowedOrigins: [origin], secureCookies: false, otpTtlSeconds: 300, sessionTtlSeconds: 1800, emailDelivery: 'database' });
+  const request = (method: 'get' | 'post' | 'patch' | 'delete', path: string, body?: object, token = admin.token) => {
+    const req = supertest(app)[method]('/api/admin/' + path).set('Cookie', 'calling_app_session=' + token).set('Origin', origin).set('X-Calling-App-Request', '1');
+    return body ? req.send({ requestId: randomUUID(), ...body }) : req;
+  };
+  return { app, admin, caller, directory, provider, auth, request, file, usersFile, users };
+}
+describe('administrator location/desk/account operations', () => {
+  it('denies anonymous, caller, forged role and foreign-origin mutations and never returns password material', async () => {
+    const f = await fixture();
+    await supertest(f.app).get('/api/admin/directory').expect(401);
+    await f.request('get', 'directory', undefined, f.caller.token).expect(403);
+    await supertest(f.app).post('/api/admin/locations').set('Cookie', 'calling_app_session=' + f.admin.token).set('Origin', 'https://foreign.test').set('X-Calling-App-Request', '1').send({ requestId: randomUUID(), name: 'Forged', address: '' }).expect(403);
+    await f.request('post', 'users', { email: 'forged@test.local', password, displayName: 'Forged', role: 'ADMIN', authorizedReceiverIds: [] }).expect(400);
+    const result = await f.request('get', 'directory').expect(200);
+    expect(result.text).not.toContain('passwordHash'); expect(result.text).not.toContain('salt'); expect(result.text).not.toContain(password);
+    expect(result.headers['cache-control']).toBe('no-store');
+    await f.request('patch', 'users/' + f.admin.identity.userId, { disabled: true }).expect(403);
+  });
+  it('persists locations/desks, validates relationships and protects assigned desks from deletion', async () => {
+    const f = await fixture();
+    const location = await f.request('post', 'locations', { name: 'Office', address: 'Building A' }).expect(200);
+    await f.request('post', 'locations', { name: 'office', address: '' }).expect(409);
+    await f.request('post', 'desks', { receiverEndpointId: 'desk-2', name: 'Desk 2', locationId: randomUUID() }).expect(400);
+    await f.request('post', 'desks', { receiverEndpointId: 'desk-2', name: 'Desk 2', locationId: location.body.locationId }).expect(200);
+    await f.request('patch', 'desks/desk-2', { receiverEndpointId: 'different', name: 'Desk', locationId: location.body.locationId }).expect(400);
+    await f.request('delete', 'locations/' + location.body.locationId, {}).expect(409);
+    await f.request('delete', 'desks/receiver-1', {}).expect(409);
+    await f.request('patch', 'locations/' + location.body.locationId, { name: 'Main Office', address: 'Building B' }).expect(200);
+    const stored = JSON.parse(await readFile(f.file, 'utf8'));
+    expect(stored.locations.some((item: { name: string }) => item.name === 'Main Office')).toBe(true);
+    await f.request('delete', 'desks/desk-2', {}).expect(204); await f.request('delete', 'locations/' + location.body.locationId, {}).expect(204);
+  });
+  it('deduplicates concurrent creation, hashes passwords, enforces assignments and hot-loads new login accounts', async () => {
+    const f = await fixture(); const locationId = f.directory.snapshot().locations[0]!.locationId;
+    await f.request('post', 'desks', { receiverEndpointId: 'desk-2', name: 'Desk 2', locationId }).expect(200);
+    const body = { requestId: randomUUID(), email: 'new@test.local', displayName: 'New receiver', password, role: 'RECEIVER', authorizedReceiverIds: ['desk-2'], assignedReceiverId: 'desk-2' };
+    const [one, two] = await Promise.all([f.request('post', 'users', body), f.request('post', 'users', body)]);
+    expect(one.status).toBe(200); expect(two.body).toEqual(one.body); expect(one.body).not.toHaveProperty('passwordHash');
+    expect(f.directory.snapshot().users.filter((item) => item.email === body.email)).toHaveLength(1);
+    expect(await f.provider.verifyPassword(body.email, password)).toMatchObject({ role: 'RECEIVER', assignedReceiverId: 'desk-2' });
+    const disk = developmentUsersSchema.parse(JSON.parse(await readFile(f.usersFile, 'utf8')));
+    expect(disk.find((item) => item.email === body.email)?.passwordHash).toHaveLength(128);
+    await f.request('post', 'users', { ...body, displayName: 'Changed' }).expect(409);
+    await f.request('post', 'users', { ...body, requestId: randomUUID(), email: 'occupied@test.local' }).expect(409);
+    await f.request('post', 'users', { requestId: randomUUID(), email: 'bad@test.local', displayName: 'Invalid', password, role: 'CALLER', authorizedReceiverIds: ['nonexistent'] }).expect(400);
+    const reloaded = await AdminDirectory.load(f.file, f.usersFile, await DevelopmentIdentityProvider.fromFile(f.usersFile, 'test'), 'test');
+    expect(reloaded.snapshot().users.some((item) => item.email === body.email)).toBe(true);
+    const inFlightPassword = f.provider.verifyPassword('caller@test.local', password);
+    await f.request('patch', 'users/' + f.caller.identity.userId, { disabled: true }).expect(200);
+    expect(await inFlightPassword).toBeNull();
+    expect(() => f.auth.authenticate(f.caller.token)).toThrow('Sign in'); expect(await f.provider.verifyPassword('caller@test.local', password)).toBeNull();
+    await f.request('patch', 'users/' + f.caller.identity.userId, { disabled: false }).expect(200);
+    expect(await f.provider.verifyPassword('caller@test.local', password)).toMatchObject({ role: 'CALLER' });
+  });
+  it('updates caller desk permissions, persists them and revokes sessions issued with the old access', async () => {
+    const f = await fixture(); const locationId = f.directory.snapshot().locations[0]!.locationId;
+    await f.request('post', 'desks', { receiverEndpointId: 'desk-2', name: 'Desk 2', locationId }).expect(200);
+    const updated = await f.request('patch', 'users/' + f.caller.identity.userId + '/permissions', { authorizedReceiverIds: ['receiver-1', 'desk-2'] }).expect(200);
+    expect(updated.body.authorizedReceiverIds).toEqual(['receiver-1', 'desk-2']);
+    expect(() => f.auth.authenticate(f.caller.token)).toThrow('Sign in');
+    expect(await f.provider.verifyPassword('caller@test.local', password)).toMatchObject({ role: 'CALLER', authorizedReceiverIds: ['receiver-1', 'desk-2'] });
+    const disk = developmentUsersSchema.parse(JSON.parse(await readFile(f.usersFile, 'utf8')));
+    expect(disk.find(item => item.userId === f.caller.identity.userId)?.authorizedReceiverIds).toEqual(['receiver-1', 'desk-2']);
+    await f.request('patch', 'users/' + f.caller.identity.userId + '/permissions', { authorizedReceiverIds: ['desk-2', 'desk-2'] }).expect(400);
+    await f.request('patch', 'users/' + f.users.find(item => item.role === 'RECEIVER')!.userId + '/permissions', { authorizedReceiverIds: ['receiver-1'] }).expect(403);
+  });
+  it('serializes different concurrent requests for the same email instead of losing file updates', async () => {
+    const f = await fixture();
+    const input = { email: 'race@test.local', displayName: 'Race', password, role: 'CALLER', authorizedReceiverIds: ['receiver-1'] };
+    const results = await Promise.all([f.request('post', 'users', input), f.request('post', 'users', input)]);
+    expect(results.map((result) => result.status).sort()).toEqual([200, 409]);
+    expect(f.directory.snapshot().users.filter((item) => item.email === input.email)).toHaveLength(1);
+    await expect(AdminDirectory.load(f.file, f.usersFile, f.provider, 'production')).rejects.toThrow('forbidden');
+  });
+});

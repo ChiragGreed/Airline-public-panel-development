@@ -1,0 +1,26 @@
+# Local Docker Desktop validation only: start app.yml first.
+name: calling-app-local-turn
+services:
+  turn-local:
+    image: coturn/coturn:4.18.0-r0@sha256:bbefd3e1fdfdc0d58770fe01b581fd8b00d9f3a5580d00acb77cf719a6bc78e3
+    container_name: calling-app-turn-local
+    user: "65534:65534"
+    entrypoint: [turnserver]
+    command: ["-c", "/etc/coturn/turnserver.conf"]
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: [no-new-privileges:true]
+    ports: ["127.0.0.1:4443:443"]
+    volumes:
+      - ./secrets/turnserver.local.conf:/etc/coturn/turnserver.conf:ro
+      - ./infrastructure/certs/local:/etc/coturn/certs:ro
+    networks:
+      app:
+        ipv4_address: 172.30.50.4
+networks:
+  app:
+    external: true
+    name: calling-app_app
